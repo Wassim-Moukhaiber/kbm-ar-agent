@@ -17,6 +17,10 @@ import threading
 import shutil
 from datetime import datetime, timedelta
 
+# Set API key from environment variable
+# Export ANTHROPIC_API_KEY in your shell before running this application
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
+
 # ── Configuration ────────────────────────────────────────────────────────────
 
 APP_TITLE = "KBM AI Accounts Receivable Agent"
@@ -310,9 +314,6 @@ class AIParser:
         try:
             from anthropic import Anthropic
             API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
-            if not API_KEY:
-                self.error = "Set ANTHROPIC_API_KEY environment variable"
-                return False
             self.client = Anthropic(api_key=API_KEY)
             return True
         except Exception as e:
@@ -562,7 +563,10 @@ class ARAgentApp:
     def __init__(self, root):
         self.root = root
         self.root.title(APP_TITLE)
-        self.root.geometry("1300x750")
+        # Maximize to fill screen
+        screen_w = root.winfo_screenwidth()
+        screen_h = root.winfo_screenheight()
+        self.root.geometry(f"{screen_w}x{screen_h}+0+0")
         self.root.minsize(1100, 600)
 
         # Style
@@ -632,12 +636,13 @@ class DashboardTab(ttk.Frame):
 
         self.kpi_labels = {}
         kpis = [("Opportunities", "opps"), ("Total Value", "total"),
-                ("Invoiced", "invoiced"), ("Received", "paid"), ("Outstanding", "balance")]
+                ("Invoiced", "invoiced"), ("Received", "paid"),
+                ("Outstanding", "balance"), ("To Collect", "to_collect")]
         for i, (label, key) in enumerate(kpis):
-            f = ttk.LabelFrame(cards, text=label, padding=10)
-            f.grid(row=0, column=i, padx=6, pady=3, sticky="nsew")
+            f = ttk.LabelFrame(cards, text=label, padding=8)
+            f.grid(row=0, column=i, padx=4, pady=3, sticky="nsew")
             cards.columnconfigure(i, weight=1)
-            lbl = ttk.Label(f, text="0", font=("Segoe UI", 16, "bold"))
+            lbl = ttk.Label(f, text="0", font=("Segoe UI", 14, "bold"))
             lbl.pack()
             self.kpi_labels[key] = lbl
 
@@ -659,17 +664,28 @@ class DashboardTab(ttk.Frame):
         total_val = 0
         total_inv = 0
         total_paid = 0
-        total_bal = 0
         for row in c.fetchall():
             rate = KWD_TO_USD if (row["currency"] or "USD") == "KWD" else 1.0
             total_val += (row["total_value"] or 0) * rate
             total_inv += (row["invoiced_amount"] or 0) * rate
             total_paid += (row["paid_amount"] or 0) * rate
-            total_bal += (row["balance"] or 0) * rate
+
+        # Outstanding = Total Invoiced - Total Received
+        outstanding = total_inv - total_paid
+
+        # To Collect = sum of balance_due on invoices with status Draft/Issued/Partial
+        c.execute("SELECT balance_due, currency FROM invoices WHERE status IN ('Draft', 'Issued', 'Partial')")
+        to_collect = 0
+        for row in c.fetchall():
+            rate = KWD_TO_USD if (row["currency"] or "USD") == "KWD" else 1.0
+            to_collect += (row["balance_due"] or 0) * rate
+
         self.kpi_labels["total"].config(text=f"${total_val:,.0f}")
         self.kpi_labels["invoiced"].config(text=f"${total_inv:,.0f}")
         self.kpi_labels["paid"].config(text=f"${total_paid:,.0f}")
-        self.kpi_labels["balance"].config(text=f"${total_bal:,.0f}")
+        self.kpi_labels["balance"].config(text=f"${outstanding:,.0f}")
+        self.kpi_labels["to_collect"].config(text=f"${to_collect:,.0f}",
+                                              foreground="#c62828" if to_collect > 0 else "#2e7d32")
 
         # Activity log
         c.execute("SELECT * FROM activity_log ORDER BY id DESC LIMIT 30")
@@ -1544,6 +1560,8 @@ class PaymentsTab(ttk.Frame):
                    command=self._record_payment).pack(side="right", padx=3)
         ttk.Button(tb, text="Import Bank Statement (AI)",
                    command=self._import_bank).pack(side="right", padx=3)
+        ttk.Button(tb, text="Partial Collections",
+                   command=self._show_partial_collections).pack(side="right", padx=3)
         ttk.Button(tb, text="Delete", command=self._delete_payment).pack(side="right", padx=3)
 
         cols = ("ID", "Date", "Opp Ref", "Customer", "Invoice", "Amount", "Reference", "Source")
@@ -1758,6 +1776,80 @@ class PaymentsTab(ttk.Frame):
         self.refresh_list()
         self.app.set_status("Payment deleted")
 
+    def _show_partial_collections(self):
+        """Show all issued/partial invoices with remaining balance to collect."""
+        conn = get_db()
+        c = conn.cursor()
+        c.execute("""SELECT i.invoice_number, i.customer_name, i.currency,
+                     i.total_amount, i.amount_paid, i.balance_due, i.status, i.invoice_date
+                     FROM invoices i
+                     WHERE i.status IN ('Draft', 'Issued', 'Partial')
+                     ORDER BY i.balance_due DESC""")
+        rows = [dict(r) for r in c.fetchall()]
+        conn.close()
+
+        dlg = tk.Toplevel(self)
+        dlg.title("Partial Collections - Invoices To Collect")
+        sw = dlg.winfo_screenwidth()
+        sh = dlg.winfo_screenheight()
+        dlg.geometry(f"{min(sw-60, 900)}x{min(sh-60, 520)}")
+        dlg.transient(self.winfo_toplevel())
+        dlg.grab_set()
+
+        ttk.Label(dlg, text="Invoices with Outstanding Balance to Collect",
+                  font=("Segoe UI", 12, "bold")).pack(anchor="w", padx=10, pady=(10, 5))
+
+        KWD_TO_USD = 3.27
+        total_to_collect = 0
+        total_collected = 0
+        total_issued = 0
+        for r in rows:
+            rate = KWD_TO_USD if (r["currency"] or "USD") == "KWD" else 1.0
+            total_to_collect += (r["balance_due"] or 0) * rate
+            total_collected += (r["amount_paid"] or 0) * rate
+            total_issued += (r["total_amount"] or 0) * rate
+
+        sf = ttk.Frame(dlg)
+        sf.pack(fill="x", padx=10, pady=5)
+        ttk.Label(sf, text=f"Total Issued: ${total_issued:,.0f}",
+                  font=("Segoe UI", 11, "bold")).pack(side="left", padx=10)
+        ttk.Label(sf, text=f"Collected: ${total_collected:,.0f}",
+                  font=("Segoe UI", 11, "bold"), foreground="#2e7d32").pack(side="left", padx=10)
+        ttk.Label(sf, text=f"To Collect: ${total_to_collect:,.0f}",
+                  font=("Segoe UI", 11, "bold"), foreground="#c62828").pack(side="left", padx=10)
+
+        ttk.Separator(dlg).pack(fill="x", padx=10, pady=5)
+
+        cols = ("Invoice #", "Customer", "Date", "Currency", "Invoiced", "Paid", "To Collect", "Status")
+        tree = ttk.Treeview(dlg, columns=cols, show="headings", height=14)
+        widths = {"Invoice #": 110, "Customer": 180, "Date": 85, "Currency": 60,
+                  "Invoiced": 100, "Paid": 100, "To Collect": 100, "Status": 70}
+        for col in cols:
+            tree.heading(col, text=col)
+            tree.column(col, width=widths.get(col, 80), minwidth=40)
+
+        vsb = ttk.Scrollbar(dlg, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=vsb.set)
+        tree.pack(side="left", fill="both", expand=True, padx=(10, 0), pady=5)
+        vsb.pack(side="left", fill="y", pady=5, padx=(0, 10))
+
+        for r in rows:
+            cur = r["currency"] or "USD"
+            tag = "partial" if r["amount_paid"] > 0 else "unpaid"
+            tree.insert("", "end", values=(
+                r["invoice_number"], r["customer_name"], r["invoice_date"], cur,
+                f"{r['total_amount']:,.2f}", f"{r['amount_paid']:,.2f}",
+                f"{r['balance_due']:,.2f}", r["status"]), tags=(tag,))
+
+        tree.tag_configure("partial", background="#fff3e0")
+        tree.tag_configure("unpaid", background="#ffebee")
+
+        bf = ttk.Frame(dlg)
+        bf.pack(fill="x", padx=10, pady=8)
+        ttk.Button(bf, text="Close", command=dlg.destroy).pack(side="right", padx=3)
+        ttk.Button(bf, text="Refresh Dashboard", style="Accent.TButton",
+                   command=lambda: [self.app.dashboard_tab.refresh(), dlg.destroy()]).pack(side="right", padx=3)
+
 
 # ── Payment Dialog ───────────────────────────────────────────────────────────
 
@@ -1871,7 +1963,9 @@ class BankMatchDialog(tk.Toplevel):
     def __init__(self, parent, transactions, app):
         super().__init__(parent)
         self.title("Match Bank Transactions to Invoices")
-        self.geometry("1100x700")
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        self.geometry(f"{sw-40}x{sh-40}+20+20")
         self.transient(parent)
         self.grab_set()
         self.matched_payments = []
@@ -1883,7 +1977,7 @@ class BankMatchDialog(tk.Toplevel):
         c = conn.cursor()
         c.execute("""SELECT i.id, i.invoice_number, i.customer_name, i.balance_due,
                      i.opportunity_id, i.currency, i.invoice_date, i.total_amount
-                     FROM invoices i WHERE i.status IN ('Issued', 'Partial')
+                     FROM invoices i WHERE i.status IN ('Draft', 'Issued', 'Partial')
                      ORDER BY i.id DESC""")
         self.invoices = [dict(r) for r in c.fetchall()]
         conn.close()
@@ -1934,76 +2028,66 @@ class BankMatchDialog(tk.Toplevel):
         self.selected_invoices = {}  # inv_id -> True/False
         for inv in self.invoices:
             iid = self.inv_tree.insert("", "end", values=(
-                "[ ]", inv["invoice_number"], inv["customer_name"],
+                "", inv["invoice_number"], inv["customer_name"],
                 inv.get("invoice_date", ""), inv.get("currency", "USD"),
                 f"{inv['total_amount']:,.2f}", f"{inv['balance_due']:,.2f}"))
             self.selected_invoices[iid] = False
 
         self.inv_tree.bind("<Double-1>", self._toggle_invoice)
 
-        # ── Bottom: Summary & Difference Allocation ──
-        summary_frame = ttk.LabelFrame(self, text="3. Reconciliation Summary", padding=8)
-        summary_frame.pack(fill="x", padx=10, pady=5)
+        # ── Bottom: Summary & Allocation (compact grid) ──
+        summary_frame = ttk.LabelFrame(self, text="3. Reconciliation", padding=4)
+        summary_frame.pack(fill="x", padx=8, pady=3)
 
-        row0 = ttk.Frame(summary_frame)
-        row0.pack(fill="x")
+        sg = ttk.Frame(summary_frame)
+        sg.pack(fill="x")
 
-        ttk.Label(row0, text="Bank Amount:", font=("Segoe UI", 10, "bold")).grid(row=0, column=0, sticky="w", padx=5)
-        self.lbl_bank_amt = ttk.Label(row0, text="0.00", font=("Segoe UI", 10))
-        self.lbl_bank_amt.grid(row=0, column=1, sticky="w", padx=5)
+        # Row 0: Bank Amount | Total Invoices | Difference
+        ttk.Label(sg, text="Bank Amt:", font=FONT_MAIN).grid(row=0, column=0, sticky="w", padx=3)
+        self.lbl_bank_amt = ttk.Label(sg, text="0.00", font=("Segoe UI", 10, "bold"))
+        self.lbl_bank_amt.grid(row=0, column=1, sticky="w", padx=3)
+        ttk.Label(sg, text="Inv Total:", font=FONT_MAIN).grid(row=0, column=2, sticky="w", padx=3)
+        self.lbl_inv_total = ttk.Label(sg, text="0.00", font=("Segoe UI", 10, "bold"))
+        self.lbl_inv_total.grid(row=0, column=3, sticky="w", padx=3)
+        ttk.Label(sg, text="Diff:", font=FONT_MAIN).grid(row=0, column=4, sticky="w", padx=3)
+        self.lbl_diff = ttk.Label(sg, text="0.00", font=("Segoe UI", 10, "bold"), foreground="red")
+        self.lbl_diff.grid(row=0, column=5, sticky="w", padx=3)
 
-        ttk.Label(row0, text="Total Invoices:", font=("Segoe UI", 10, "bold")).grid(row=0, column=2, sticky="w", padx=15)
-        self.lbl_inv_total = ttk.Label(row0, text="0.00", font=("Segoe UI", 10))
-        self.lbl_inv_total.grid(row=0, column=3, sticky="w", padx=5)
-
-        ttk.Label(row0, text="Difference:", font=("Segoe UI", 10, "bold")).grid(row=0, column=4, sticky="w", padx=15)
-        self.lbl_diff = ttk.Label(row0, text="0.00", font=("Segoe UI", 10, "bold"), foreground="red")
-        self.lbl_diff.grid(row=0, column=5, sticky="w", padx=5)
-
-        # Difference allocation
-        diff_frame = ttk.Frame(summary_frame)
-        diff_frame.pack(fill="x", pady=(8, 0))
-
-        ttk.Label(diff_frame, text="Allocate Difference:", font=("Segoe UI", 10, "bold")).grid(row=0, column=0, sticky="w", padx=5)
-
-        ttk.Label(diff_frame, text="Bank Charges:", font=FONT_MAIN).grid(row=1, column=0, sticky="w", padx=5, pady=2)
-        self.ent_bank_charges = ttk.Entry(diff_frame, width=15, font=FONT_MAIN)
-        self.ent_bank_charges.grid(row=1, column=1, padx=5, pady=2)
+        # Row 1: Bank Charges | Ret-IBM | Ret-KBM
+        ttk.Label(sg, text="Bank Chg:", font=FONT_MAIN).grid(row=1, column=0, sticky="w", padx=3, pady=1)
+        self.ent_bank_charges = ttk.Entry(sg, width=12, font=FONT_MAIN)
+        self.ent_bank_charges.grid(row=1, column=1, padx=3, pady=1)
         self.ent_bank_charges.insert(0, "0.00")
-
-        ttk.Label(diff_frame, text="Retention - IBM:", font=FONT_MAIN).grid(row=1, column=2, sticky="w", padx=5, pady=2)
-        self.ent_ret_ibm = ttk.Entry(diff_frame, width=15, font=FONT_MAIN)
-        self.ent_ret_ibm.grid(row=1, column=3, padx=5, pady=2)
+        ttk.Label(sg, text="Ret-IBM:", font=FONT_MAIN).grid(row=1, column=2, sticky="w", padx=3, pady=1)
+        self.ent_ret_ibm = ttk.Entry(sg, width=12, font=FONT_MAIN)
+        self.ent_ret_ibm.grid(row=1, column=3, padx=3, pady=1)
         self.ent_ret_ibm.insert(0, "0.00")
-
-        ttk.Label(diff_frame, text="Retention - KBM:", font=FONT_MAIN).grid(row=2, column=0, sticky="w", padx=5, pady=2)
-        self.ent_ret_kbm = ttk.Entry(diff_frame, width=15, font=FONT_MAIN)
-        self.ent_ret_kbm.grid(row=2, column=1, padx=5, pady=2)
+        ttk.Label(sg, text="Ret-KBM:", font=FONT_MAIN).grid(row=1, column=4, sticky="w", padx=3, pady=1)
+        self.ent_ret_kbm = ttk.Entry(sg, width=12, font=FONT_MAIN)
+        self.ent_ret_kbm.grid(row=1, column=5, padx=3, pady=1)
         self.ent_ret_kbm.insert(0, "0.00")
 
-        ttk.Label(diff_frame, text="Retention - Contract:", font=FONT_MAIN).grid(row=2, column=2, sticky="w", padx=5, pady=2)
-        self.ent_ret_contract = ttk.Entry(diff_frame, width=15, font=FONT_MAIN)
-        self.ent_ret_contract.grid(row=2, column=3, padx=5, pady=2)
+        # Row 2: Ret-Contract | FX Diff | Unallocated
+        ttk.Label(sg, text="Ret-Ctr:", font=FONT_MAIN).grid(row=2, column=0, sticky="w", padx=3, pady=1)
+        self.ent_ret_contract = ttk.Entry(sg, width=12, font=FONT_MAIN)
+        self.ent_ret_contract.grid(row=2, column=1, padx=3, pady=1)
         self.ent_ret_contract.insert(0, "0.00")
-
-        ttk.Label(diff_frame, text="Exchange Rate Diff:", font=FONT_MAIN).grid(row=3, column=0, sticky="w", padx=5, pady=2)
-        self.ent_fx_diff = ttk.Entry(diff_frame, width=15, font=FONT_MAIN)
-        self.ent_fx_diff.grid(row=3, column=1, padx=5, pady=2)
+        ttk.Label(sg, text="FX Diff:", font=FONT_MAIN).grid(row=2, column=2, sticky="w", padx=3, pady=1)
+        self.ent_fx_diff = ttk.Entry(sg, width=12, font=FONT_MAIN)
+        self.ent_fx_diff.grid(row=2, column=3, padx=3, pady=1)
         self.ent_fx_diff.insert(0, "0.00")
+        ttk.Label(sg, text="Unalloc:", font=("Segoe UI", 10, "bold")).grid(row=2, column=4, sticky="w", padx=3, pady=1)
+        self.lbl_unallocated = ttk.Label(sg, text="0.00", font=("Segoe UI", 10, "bold"), foreground="red")
+        self.lbl_unallocated.grid(row=2, column=5, sticky="w", padx=3, pady=1)
 
-        ttk.Label(diff_frame, text="Unallocated:", font=("Segoe UI", 10, "bold")).grid(row=3, column=2, sticky="w", padx=5, pady=2)
-        self.lbl_unallocated = ttk.Label(diff_frame, text="0.00", font=("Segoe UI", 10, "bold"), foreground="red")
-        self.lbl_unallocated.grid(row=3, column=3, sticky="w", padx=5, pady=2)
-
-        # Bind entry changes to update unallocated
         for ent in [self.ent_bank_charges, self.ent_ret_ibm, self.ent_ret_kbm, self.ent_ret_contract, self.ent_fx_diff]:
             ent.bind("<KeyRelease>", self._update_summary)
 
-        # Buttons
+        # Buttons - always visible
         bf = ttk.Frame(self)
-        bf.pack(fill="x", padx=10, pady=8)
+        bf.pack(fill="x", padx=8, pady=(4, 6))
         ttk.Button(bf, text="Done - Close", command=self.destroy).pack(side="right", padx=3)
-        ttk.Button(bf, text="Apply Match for Selected Transaction", style="Accent.TButton",
+        ttk.Button(bf, text="Apply Match", style="Accent.TButton",
                    command=self._apply).pack(side="right", padx=3)
 
         self._current_txn_idx = None
@@ -2020,7 +2104,7 @@ class BankMatchDialog(tk.Toplevel):
         for iid in self.selected_invoices:
             self.selected_invoices[iid] = False
             vals = list(self.inv_tree.item(iid, "values"))
-            vals[0] = "[ ]"
+            vals[0] = ""
             self.inv_tree.item(iid, values=vals)
         self._update_summary()
 
@@ -2030,7 +2114,7 @@ class BankMatchDialog(tk.Toplevel):
             return
         self.selected_invoices[item] = not self.selected_invoices[item]
         vals = list(self.inv_tree.item(item, "values"))
-        vals[0] = "[X]" if self.selected_invoices[item] else "[ ]"
+        vals[0] = ">>>" if self.selected_invoices[item] else ""
         self.inv_tree.item(item, values=vals)
         self._update_summary()
 
@@ -2149,7 +2233,7 @@ class BankMatchDialog(tk.Toplevel):
         for iid in self.selected_invoices:
             self.selected_invoices[iid] = False
             vals = list(self.inv_tree.item(iid, "values"))
-            vals[0] = "[ ]"
+            vals[0] = ""
             self.inv_tree.item(iid, values=vals)
         self.lbl_bank_amt.config(text="0.00")
         self._update_summary()
@@ -2234,21 +2318,67 @@ class LoginDialog(tk.Toplevel):
 def main():
     init_db()
     root = tk.Tk()
-    root.withdraw()  # Hide main window during login
+    root.title("AR Agent - Login")
+    root.geometry("380x250")
+    root.resizable(False, False)
+    root.update_idletasks()
+    x = (root.winfo_screenwidth() - 380) // 2
+    y = (root.winfo_screenheight() - 250) // 2
+    root.geometry(f"+{x}+{y}")
+    root.attributes("-topmost", True)
+    root.after(500, lambda: root.attributes("-topmost", False))
 
-    dlg = LoginDialog(root)
-    root.wait_window(dlg)
+    main_frame = ttk.Frame(root, padding=25)
+    main_frame.pack(fill="both", expand=True)
+    ttk.Label(main_frame, text="KBM AI Accounts Receivable", font=("Segoe UI", 14, "bold")).pack(pady=(0, 5))
+    ttk.Label(main_frame, text="Please sign in to continue", font=FONT_MAIN).pack(pady=(0, 15))
 
-    if not dlg.result:
-        root.destroy()
-        return
+    row1 = ttk.Frame(main_frame)
+    row1.pack(fill="x", pady=3)
+    ttk.Label(row1, text="User ID:", font=("Segoe UI", 10, "bold"), width=10).pack(side="left")
+    user_entry = ttk.Entry(row1, width=25, font=FONT_MAIN)
+    user_entry.pack(side="left", padx=(5, 0))
 
-    logged_in_user = dlg.result
-    root.deiconify()
-    app = ARAgentApp(root)
-    app.current_user = logged_in_user
-    app.root.title(f"{APP_TITLE} - {logged_in_user['username']} ({logged_in_user['full_name']})")
-    app.set_status(f"Logged in as {logged_in_user['username']}")
+    row2 = ttk.Frame(main_frame)
+    row2.pack(fill="x", pady=3)
+    ttk.Label(row2, text="Password:", font=("Segoe UI", 10, "bold"), width=10).pack(side="left")
+    pass_entry = ttk.Entry(row2, width=25, font=FONT_MAIN, show="*")
+    pass_entry.pack(side="left", padx=(5, 0))
+
+    def do_login(_event=None):
+        username = user_entry.get().strip().upper()
+        password = pass_entry.get().strip()
+        if not username or not password:
+            messagebox.showwarning("Login", "Please enter User ID and Password.")
+            return
+        conn = get_db()
+        row = conn.execute("SELECT * FROM users WHERE UPPER(username)=? AND password=? AND active=1",
+                           (username, password)).fetchone()
+        conn.close()
+        if row:
+            user = {"id": row["id"], "username": row["username"], "full_name": row["full_name"], "role": row["role"]}
+            for w in root.winfo_children():
+                w.destroy()
+            sw = root.winfo_screenwidth()
+            sh = root.winfo_screenheight()
+            root.geometry(f"{sw}x{sh}+0+0")
+            root.minsize(1100, 600)
+            root.resizable(True, True)
+            app = ARAgentApp(root)
+            app.current_user = user
+            root.title(f"{APP_TITLE} - {user['username']} ({user['full_name']})")
+            app.set_status(f"Logged in as {user['username']}")
+        else:
+            messagebox.showerror("Login Failed", "Invalid User ID or Password.")
+            pass_entry.delete(0, "end")
+            pass_entry.focus_set()
+
+    pass_entry.bind("<Return>", do_login)
+    bf = ttk.Frame(main_frame)
+    bf.pack(fill="x", pady=(15, 0))
+    ttk.Button(bf, text="Login", style="Accent.TButton", command=do_login).pack(side="right", padx=3)
+    ttk.Button(bf, text="Exit", command=root.destroy).pack(side="right", padx=3)
+    user_entry.focus_set()
     root.mainloop()
 
 
